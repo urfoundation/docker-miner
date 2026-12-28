@@ -16,9 +16,8 @@ PROVIDER_JWT_FILE="$STATE_DIR/.provider.jwt"
 PROVIDER_LOG="/tmp/urnetwork-provider.log"
 PROVIDER_LOG_TAIL_LINES="${PROVIDER_LOG_TAIL_LINES:-10}"
 UPDATE_FLAG="/tmp/urnetwork-update-requested"
-RELEASES_API_URL="https://api.github.com/repos/urnetwork/build/releases"
+. "$APP_DIR/provider_release.sh"
 VERSION_FILE="$APP_DIR/version.txt"
-TMP_DIR="/tmp/urn_update"
 
 # Custom operator endpoints. Both or neither must be set.
 API_URL="${API_URL:-}"
@@ -548,45 +547,11 @@ func_check_update() {
     fi
     log "[INFO] Current provider version: ${CURRENT_VERSION:-none}"
 
-    page=1
-    max_pages=10
-    download_url=""
-    tag_name=""
-
-    while [ $page -le $max_pages ]; do
-        releases_json=$(curl -s "$RELEASES_API_URL?page=$page&per_page=10")
-        count=$(echo "$releases_json" | jq 'if type == "array" then length else 0 end')
-
-        [ "$count" -eq 0 ] && break
-
-        i=0
-        while [ $i -lt $count ]; do
-            tag_name=$(echo "$releases_json" | jq -r ".[$i].tag_name")
-            release_url=$(echo "$releases_json" | jq -r ".[$i].url")
-
-            log "[INFO] Checking release: $tag_name"
-
-            release_json=$(curl -s "$release_url")
-            download_url=$(echo "$release_json" | jq -r '.assets[] | select(.name | startswith("urnetwork-provider-")) | .browser_download_url')
-
-            if [ -n "$download_url" ]; then
-                log "[INFO] Found provider asset in $tag_name"
-                log "[INFO] Download URL: $download_url"
-                break 2
-            fi
-
-            i=$((i + 1))
-        done
-
-        page=$((page + 1))
-    done
-
-    if [ -z "$download_url" ]; then
-        log "[WARN] No urnetwork-provider-*.tar.gz found in any release"
+    if ! tag_name=$(provider_tag); then
+        log "[WARN] Release lookup failed, keeping installed provider"
         return 0
     fi
-
-    LATEST_VERSION=$(echo "$tag_name" | sed 's/^v//')
+    LATEST_VERSION=${tag_name#v}
     log "[INFO] Latest provider version: $LATEST_VERSION"
     if [ "$LATEST_VERSION" = "$CURRENT_VERSION" ]; then
         log "[INFO] Already at latest provider version; skipping."
@@ -594,18 +559,21 @@ func_check_update() {
     fi
 
     log "[INFO] Updating provider from ( $CURRENT_VERSION ) to ( $LATEST_VERSION )"
-    # -f matches the full command line; the kernel truncates comm to 15 chars,
-    # so -x would never match the provider binary name.
-    pkill -f "$APP_DIR/$PROVIDER_NAME" 2>/dev/null || log "[INFO] No running provider to stop"
-    mkdir -p "$TMP_DIR"
-    ARCHIVE="$TMP_DIR/urnetwork-provider_${LATEST_VERSION}.tar.gz"
-    curl -sL "$download_url" -o "$ARCHIVE"
-    tar -xzf "$ARCHIVE" -C "$TMP_DIR" "linux/${A_SYS_ARCH}/provider" > /dev/null 2>&1
-    mv "$TMP_DIR/linux/${A_SYS_ARCH}/provider" "$APP_DIR/$PROVIDER_NAME"
-    chmod +x "$APP_DIR/$PROVIDER_NAME"
-    echo "$LATEST_VERSION" > "$VERSION_FILE"
-    rm -f "$ARCHIVE"
-    log "[INFO] Update provider complete"
+    # Bootstrap and the watcher restart loop both call us with the provider stopped.
+    # Stage on the same filesystem so the final rename is atomic.
+    if ! stage=$(mktemp -d "$APP_DIR/.update.XXXXXX"); then
+        log "[WARN] Cannot stage update, keeping installed provider"
+        return 0
+    fi
+    if provider_archive "$tag_name" "$stage/archive" &&
+       provider_extract "$stage/archive" "$A_SYS_ARCH" "$stage/provider" &&
+       mv "$stage/provider" "$APP_DIR/$PROVIDER_NAME"; then
+        echo "$LATEST_VERSION" > "$VERSION_FILE"
+        log "[INFO] Update provider complete"
+    else
+        log "[WARN] Failed to install $tag_name, keeping installed provider"
+    fi
+    rm -rf "$stage"
 }
 
 # === Daily Update Watcher (UTC) ===

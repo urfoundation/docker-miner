@@ -25,6 +25,7 @@ COPY scripts/*.sh /app/
 
 RUN dos2unix /app/*.sh && chmod +x /app/*.sh
 
+ARG PROVIDER_TAG
 RUN /app/start_update.sh
 
 # The provider replaces its own binary in /app during daily updates, so the
